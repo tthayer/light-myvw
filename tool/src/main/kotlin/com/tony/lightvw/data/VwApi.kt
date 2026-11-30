@@ -615,6 +615,15 @@ class VwApi {
         return "VW stopped at $page (HTTP $status, $host). $reason"
     }
 
+    private fun isAuthContinuation(url: String): Boolean =
+        url.startsWith(REDIRECT_URI) ||
+            url.contains("code=") ||
+            url.contains("/oidc/") ||
+            url.contains("/oauth/") ||
+            url.contains("/sso") ||
+            url.contains("/callback") ||
+            url.contains("/consent")
+
     private fun redirectFromBody(html: String, baseUrl: String): String? {
         val meta = regexValue(
             html,
