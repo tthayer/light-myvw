@@ -20,28 +20,18 @@ No analytics, ads, feeds, or background tracking.
 | --- | --- |
 | Light SDK tool scaffold | Builds against `light-sdk` 0.2.12 |
 | UI, navigation, demo mode | Working |
-| myVW sign-in protocol | Implemented |
-| Live myVW sign-in | **Often blocked by Volkswagen** |
+| myVW sign-in protocol | Implemented from the current APK |
+| Live myVW sign-in | Implemented; may stop at VW 2FA/consent |
 | Status + remote commands | Implemented, untested on live cars |
 
-**Read this before trying your account.** Volkswagen tightened its North
-American token endpoint around July 2026. The password step still succeeds, but
-the authorization-code exchange can return:
-
-```json
-{"error":{"errorCode":"INVALID_REQUEST",
-"origin":"CarnetSPAuthorizationServer"}}
-```
-
-with HTTP 401. VW now appears to require its official, Play-Integrity-attested
-app for that exchange. The Light Phone has no Play Services, so an on-device
-third-party client cannot satisfy it. This is a server-side gate, not a bad
-password. The app reports it as `AuthBlocked` and explains it in the UI instead
-of asking you to retry the password.
-
-If VW relaxes that gate, or your account is not affected, the client should
-work. Until then use **DEMO** in the app to exercise the full UI. See
-[`docs/AUTH.md`](docs/AUTH.md) for the protocol notes and the evidence.
+**Login note.** The current myVW app uses a WebView for OIDC, not a native
+password API. VW NA's token endpoint also requires a `play_integrity_token`
+form field; maintained third-party clients currently satisfy it with the
+literal placeholder `"unavailable"` because VW checks presence, not validity.
+This client does the same, as a WebView cannot run inside the Light SDK's
+sandboxed UI. If your account has emailed-code or TOTP verification, login will
+stop at that step and the app will say so. See [`docs/AUTH.md`](docs/AUTH.md)
+for the full decompiled flow.
 
 ## Build
 

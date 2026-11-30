@@ -17,6 +17,7 @@ data class VwTokens(
     val accessExpiresAt: Long = 0L,
     val idExpiresAt: Long = 0L,
     val refreshExpiresAt: Long = 0L,
+    val codeVerifier: String = "",
 ) {
     fun accessValid(now: Long = nowSeconds()) = accessToken.isNotBlank() && accessExpiresAt > now + 60
 

@@ -1,6 +1,7 @@
 package com.tony.lightvw.data
 
 import android.util.Base64
+import android.util.Log
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
 import io.ktor.client.plugins.HttpTimeout
@@ -79,10 +80,13 @@ class VwApi {
             parameter("ui_locales", "en-US")
             header(HttpHeaders.UserAgent, WEB_USER_AGENT)
         }
+        val startHtml = start.bodyAsText()
         val startUrl = start.request.url.toString()
+        Log.d(AUTH_TAG, "authorize status=${start.status.value} page=${pageTitle(startHtml)} url=${safeUrl(startUrl)}")
 
-        val identifierForm = parseForm(start.bodyAsText(), "/login/identifier")
+        val identifierForm = parseForm(startHtml, "/login/identifier")
             ?: throw VwApiException(Kind.AuthFailed, "VW sign-in page changed; email form not found.")
+        Log.d(AUTH_TAG, "email-form action=${safeUrl(resolveUrl(startUrl, identifierForm.action))} fields=${identifierForm.fields.keys}")
 
         val identifierResponse = followRedirects(
             postForm(
@@ -90,6 +94,12 @@ class VwApi {
                 identifierForm.fields + mapOf("email" to credentials.email),
                 referer = startUrl,
             ),
+        )
+        val identifierHtml = identifierResponse.bodyAsText()
+        Log.d(
+            AUTH_TAG,
+            "email-submit status=${identifierResponse.status.value} page=${pageTitle(identifierHtml)} " +
+                "url=${safeUrl(identifierResponse.request.url.toString())}",
         )
         if (identifierResponse.status.value >= 400) {
             throw VwApiException(
@@ -100,15 +110,13 @@ class VwApi {
 
         val passwordResponse = submitPassword(
             pageUrl = identifierResponse.request.url.toString(),
-            html = identifierResponse.bodyAsText(),
+            html = identifierHtml,
             credentials = credentials,
+            emailUrl = resolveUrl(startUrl, identifierForm.action),
+            step1Fields = identifierForm.fields,
         )
 
         val code = extractAuthorizationCode(passwordResponse)
-            ?: throw VwApiException(
-                Kind.AuthFailed,
-                "VW did not return an authorization code. Check the email, password and that the account has myVW access.",
-            )
 
         val tokens = exchangeCode(code, pkce.verifier)
         val garage = loadGarage(tokens)
@@ -134,12 +142,15 @@ class VwApi {
             appHeaders()
             setBody(
                 formBody(
-                    mapOf(
-                        "refresh_token" to tokens.refreshToken,
-                        "client_id" to CLIENT_ID,
-                        "grant_type" to "refresh_token",
-                        "code_verifier" to randomHex(32),
-                    ),
+                    buildMap {
+                        put("refresh_token", tokens.refreshToken)
+                        put("client_id", CLIENT_ID)
+                        put("grant_type", "refresh_token")
+                        put("play_integrity_token", "unavailable")
+                        if (tokens.codeVerifier.isNotBlank()) {
+                            put("code_verifier", tokens.codeVerifier)
+                        }
+                    },
                 ),
             )
         }
@@ -150,6 +161,7 @@ class VwApi {
                 idToken = refreshed.idToken.ifBlank { tokens.idToken },
                 refreshToken = refreshed.refreshToken.ifBlank { tokens.refreshToken },
                 refreshExpiresAt = refreshed.refreshExpiresAt.takeIf { it > 0 } ?: tokens.refreshExpiresAt,
+                codeVerifier = tokens.codeVerifier,
             )
         }.getOrNull()
     }
@@ -162,17 +174,27 @@ class VwApi {
             query = mapOf("idToken" to tokens.idToken),
         )
         val root = responseJson(response)
-        val data = root.child("data") ?: throw VwApiException(Kind.Http, "VW returned no account data.")
-        val user = data.child("user")
-        val userId = user?.text("userId") ?: throw VwApiException(Kind.Http, "VW returned no user id.")
-        val vwId = user.text("vwId").orEmpty()
-        val vehicles = data.child("vehicles")?.jsonArray.orEmpty().mapNotNull { element ->
+        // VW NA has served both {"data":{...}} and a flat model depending on
+        // the backend generation. Walk both rather than assuming one.
+        val data = root.child("data") ?: root
+        val user = data.child("user") ?: data.child("customer") ?: root.child("user")
+        val userId = user?.text("userId")
+            ?: data.text("userId")
+            ?: jwtClaimString(tokens.accessToken, "sub")
+            ?: throw VwApiException(Kind.Http, "VW returned no user id.")
+        val vwId = user?.text("vwId") ?: data.text("vwId") ?: ""
+        val vehicleArray = data.child("vehicles")?.jsonArray
+            ?: data.child("_vehicles")?.jsonArray
+            ?: root.child("vehicles")?.jsonArray
+            ?: emptyList()
+        val vehicles = vehicleArray.mapNotNull { element ->
             val wrapper = element.jsonObject
             val vehicle = wrapper.child("vehicle") ?: wrapper
             val roles = wrapper.child("rolesAndRights")
-            val vehicleId = vehicle.text("vehicleId") ?: return@mapNotNull null
+            val vehicleId = vehicle.text("vehicleId") ?: vehicle.text("uuid") ?: return@mapNotNull null
             val modelName = vehicle.text("modelName").orEmpty()
             val modelDesc = vehicle.text("modelDesc").orEmpty()
+            val fuelType = vehicle.text("fuelType").orEmpty()
             GarageVehicle(
                 vehicleId = vehicleId,
                 vin = vehicle.text("vin").orEmpty(),
@@ -183,10 +205,12 @@ class VwApi {
                 tspAccountNumber = roles?.text("tspAccountNum")
                     ?: roles?.text("tspAccountNumber")
                     ?: vehicle.text("tspAccountNum").orEmpty(),
-                electric = listOf(modelName, modelDesc).any {
+                nickname = vehicle.text("vehicleNickName") ?: vehicle.text("nickname").orEmpty(),
+                electric = listOf(modelName, modelDesc, fuelType).any {
                     it.contains("ID.", ignoreCase = true) ||
                         it.contains("e-Golf", ignoreCase = true) ||
-                        it.contains("id_", ignoreCase = true)
+                        it.contains("id_", ignoreCase = true) ||
+                        it.contains("electric", ignoreCase = true)
                 },
             )
         }
@@ -388,6 +412,10 @@ class VwApi {
                 "redirect_uri" to REDIRECT_URI,
                 "code_verifier" to verifier,
                 "grant_type" to "authorization_code",
+                // VW NA checks that this field is present, not that it is a
+                // genuine Play Integrity attestation. The official app omits it
+                // on the code exchange; maintained NA clients send a placeholder.
+                "play_integrity_token" to "unavailable",
             ),
             appHeaders = true,
         )
@@ -409,10 +437,10 @@ class VwApi {
                 },
             )
         }
-        return parseTokens(text)
+        return parseTokens(text, verifier)
     }
 
-    private fun parseTokens(text: String): VwTokens {
+    private fun parseTokens(text: String, codeVerifier: String = ""): VwTokens {
         val obj = json.parseToJsonElement(text).jsonObject
         val now = nowSeconds()
         return VwTokens(
@@ -422,6 +450,7 @@ class VwApi {
             accessExpiresAt = now + (obj.long("expires_in") ?: 1800L),
             idExpiresAt = now + (obj.long("id_expires_in") ?: 1800L),
             refreshExpiresAt = now + (obj.long("refresh_expires_in") ?: 0L),
+            codeVerifier = codeVerifier,
         )
     }
 
@@ -429,59 +458,193 @@ class VwApi {
         pageUrl: String,
         html: String,
         credentials: VwCredentials,
+        emailUrl: String,
+        step1Fields: Map<String, String>,
     ): HttpResponse {
+        val lower = html.lowercase()
+        val title = pageTitle(html)
+        Log.d(AUTH_TAG, "password-page title=${title ?: "(none)"} fields=${step1Fields.keys}")
+
+        if (lower.contains("register") && lower.contains("set password")) {
+            throw VwApiException(
+                Kind.AuthFailed,
+                "VW does not recognize this email as an existing myVW account. Check the address or create the account in the official app first.",
+            )
+        }
+        if (lower.contains("terms-and-conditions") || lower.contains("terms and conditions")) {
+            throw VwApiException(
+                Kind.AuthFailed,
+                "VW is showing a terms/consent page. Open the official myVW app once, accept any pending terms, then retry here.",
+            )
+        }
+
+        val hmac = regexValue(html, """"hmac"\s*:\s*"([0-9a-fA-F]{20,})"""")
         val form = parseForm(html, "/login/authenticate")
         val action: String
         val fields: MutableMap<String, String>
-        if (form != null) {
+        if (hmac != null) {
+            // The identity page computes a fresh HMAC in JavaScript. The
+            // official app posts the ORIGINAL identifier-step CSRF/relayState
+            // with that new HMAC; reusing the password page's form fields can
+            // fail with a 200 error page instead of the OAuth redirect.
+            action = when {
+                emailUrl.contains("identifier") -> emailUrl.replace("identifier", "authenticate")
+                form != null -> resolveUrl(pageUrl, form.action)
+                else -> emailUrl
+            }
+            fields = step1Fields.toMutableMap()
+            fields["hmac"] = hmac
+            Log.d(AUTH_TAG, "password-hmac action=${safeUrl(action)}")
+        } else if (form != null) {
             action = resolveUrl(pageUrl, form.action)
             fields = form.fields.toMutableMap()
+            Log.d(AUTH_TAG, "password-form action=${safeUrl(action)} fields=${fields.keys}")
         } else {
             val csrf = regexValue(html, """csrf_token\s*:\s*['"]([^'"]+)['"]""")
-                ?: throw VwApiException(Kind.AuthFailed, "VW sign-in page changed; CSRF token not found.")
+                ?: throw VwApiException(Kind.AuthFailed, authFailureMessage(200, pageUrl, html))
             val relay = regexValue(html, """"relayState"\s*:\s*"([^"]+)"""")
-                ?: throw VwApiException(Kind.AuthFailed, "VW sign-in page changed; relay state not found.")
-            val hmac = regexValue(html, """"hmac"\s*:\s*"([^"]+)"""")
-                ?: throw VwApiException(Kind.AuthFailed, "VW sign-in page changed; HMAC not found.")
+                ?: throw VwApiException(Kind.AuthFailed, authFailureMessage(200, pageUrl, html))
+            val pageHmac = regexValue(html, """"hmac"\s*:\s*"([^"]+)"""")
+                ?: throw VwApiException(Kind.AuthFailed, authFailureMessage(200, pageUrl, html))
             val email = regexValue(html, """"email"\s*:\s*"([^"]+)"""") ?: credentials.email
             val postAction = regexValue(html, """"postAction"\s*:\s*"([^"]+)"""")
-                ?: throw VwApiException(Kind.AuthFailed, "VW sign-in page changed; password action not found.")
+                ?: throw VwApiException(Kind.AuthFailed, authFailureMessage(200, pageUrl, html))
             action = resolveUrl(pageUrl, postAction)
             fields = mutableMapOf(
                 "_csrf" to csrf,
                 "relayState" to relay,
                 "email" to email,
-                "hmac" to hmac,
+                "hmac" to pageHmac,
             )
+            Log.d(AUTH_TAG, "password-js action=${safeUrl(action)} fields=${fields.keys}")
         }
         fields["email"] = credentials.email
         fields["password"] = credentials.password
 
-        return postForm(action, fields, referer = pageUrl)
+        val response = postForm(action, fields, referer = pageUrl)
+        Log.d(AUTH_TAG, "password-submit status=${response.status.value} location=${response.headers[HttpHeaders.Location]?.let(::safeUrl) ?: "(none)"}")
+        if (response.status.value == 401) {
+            throw VwApiException(Kind.AuthFailed, "VW rejected the email/password combination (HTTP 401).")
+        }
+        if (response.status.value == 429) {
+            throw VwApiException(Kind.AuthFailed, "VW rate-limited the sign-in. Wait a few minutes before retrying.")
+        }
+        if (response.status.value >= 500) {
+            throw VwApiException(Kind.AuthFailed, "VW's sign-in service returned HTTP ${response.status.value}. This is a VW outage; try again later.")
+        }
+        if (response.status.value == 200) {
+            throw VwApiException(Kind.AuthFailed, authFailureMessage(200, pageUrl, response.bodyAsText()))
+        }
+        return response
     }
 
-    private suspend fun extractAuthorizationCode(response: HttpResponse): String? {
+    private suspend fun extractAuthorizationCode(response: HttpResponse): String {
         var current = response
         var hops = 0
-        while (hops < 12) {
+        while (hops < 20) {
+            val currentUrl = current.request.url.toString()
+            queryParam(currentUrl, "code")?.let {
+                Log.d(AUTH_TAG, "authorization-code found in final URL")
+                return it
+            }
+
             val location = current.headers[HttpHeaders.Location]
             if (location != null) {
-                if (location.startsWith(REDIRECT_URI)) return queryParam(location, "code")
-                val nextUrl = resolveUrl(current.request.url.toString(), location)
-                if (nextUrl.startsWith(REDIRECT_URI)) return queryParam(nextUrl, "code")
+                val nextUrl = resolveUrl(currentUrl, location).replace("&amp;", "&")
+                Log.d(AUTH_TAG, "redirect hop=$hops status=${current.status.value} next=${safeUrl(nextUrl)}")
+                if (nextUrl.startsWith(REDIRECT_URI)) {
+                    val code = queryParam(nextUrl, "code")
+                    if (code != null) return code
+                }
                 current = client.get(nextUrl) {
+                    webBrowserHeaders()
+                    header("X-Requested-With", "com.vw.carnet.release")
+                }
+                hops++
+                continue
+            }
+
+            val body = current.bodyAsText()
+            Log.d(
+                AUTH_TAG,
+                "no-code hop=$hops status=${current.status.value} page=${pageTitle(body)} " +
+                    "url=${safeUrl(currentUrl)}",
+            )
+            regexValue(body, """[?&]code(?:=|%3D)([A-Za-z0-9._~-]+)""")?.let { return it }
+
+            val next = redirectFromBody(body, currentUrl)
+            if (next != null) {
+                Log.d(AUTH_TAG, "body-redirect ${safeUrl(next)}")
+                if (next.startsWith(REDIRECT_URI)) {
+                    queryParam(next, "code")?.let { return it }
+                }
+                current = client.get(next) {
                     header(HttpHeaders.UserAgent, WEB_USER_AGENT)
                     header("X-Requested-With", "com.vw.carnet.release")
                 }
                 hops++
                 continue
             }
-            val body = current.bodyAsText()
-            regexValue(body, """[?&]code=([A-Za-z0-9._~-]+)""")?.let { return it }
-            return null
+
+            throw VwApiException(Kind.AuthFailed, authFailureMessage(current.status.value, currentUrl, body))
         }
-        return null
+        throw VwApiException(Kind.AuthFailed, "VW sign-in exceeded its redirect limit. Try again in a few minutes.")
     }
+
+    private fun authFailureMessage(status: Int, url: String, html: String): String {
+        val title = pageTitle(html)
+        val lower = html.lowercase()
+        val reason = when {
+            lower.contains("captcha") -> "VW displayed a CAPTCHA, which this client cannot solve."
+            lower.contains("email-otp") || lower.contains("email-code") ||
+                lower.contains("send-email-code") || lower.contains("one-time") ||
+                lower.contains("verification code") || (lower.contains("verify") && lower.contains("code")) ->
+                "VW requires an emailed verification code. This build does not support that step yet."
+            lower.contains("two-factor") || lower.contains("2fa") ->
+                "VW requires two-factor authentication. This build does not support that step yet."
+            lower.contains("login.error.throttled") || lower.contains("throttl") ||
+                lower.contains("too many") || lower.contains("try again later") ->
+                "VW rate-limited the sign-in. Wait a few minutes before retrying."
+            lower.contains("terms-and-conditions") ->
+                "VW stopped at a terms/consent page. Open the official myVW app once, accept any pending terms, then retry."
+            lower.contains("consent") ->
+                "VW stopped at a consent page. Open the official myVW app once, complete any consent prompt, then retry."
+            lower.contains("incorrect") || lower.contains("invalid credentials") ||
+                (lower.contains("error") && lower.contains("password")) ->
+                "VW rejected the email/password combination."
+            lower.contains("register") && lower.contains("password") ->
+                "VW does not recognize this email as an existing myVW account."
+            else -> "No authorization code was returned."
+        }
+        val host = runCatching { URI(url).host }.getOrNull() ?: "identity.na.vwgroup.io"
+        val page = title?.let { "\"$it\" page" } ?: "an unexpected page"
+        Log.d(AUTH_TAG, "auth-failure status=$status host=$host title=$title")
+        return "VW stopped at $page (HTTP $status, $host). $reason"
+    }
+
+    private fun redirectFromBody(html: String, baseUrl: String): String? {
+        val meta = regexValue(
+            html,
+            """<meta[^>]+http-equiv=["']refresh["'][^>]+content=["'][^"']*url=([^"';]+)""",
+        )
+        val js = regexValue(
+            html,
+            """(?:window\.)?location(?:\.href)?\s*=\s*['"]([^'"]+)['"]""",
+        ) ?: regexValue(
+            html,
+            """location\.(?:replace|assign)\(\s*['"]([^'"]+)['"]\s*\)""",
+        )
+        val target = (meta ?: js)?.trim()?.replace("&amp;", "&") ?: return null
+        return resolveUrl(baseUrl, target)
+    }
+
+    private fun pageTitle(html: String): String? =
+        regexValue(html, """<title[^>]*>(.*?)</title>""")?.trim()?.take(120)
+
+    private fun safeUrl(url: String): String = runCatching {
+        val uri = URI(url)
+        "${uri.scheme}://${uri.host}${uri.path.orEmpty()}"
+    }.getOrDefault("invalid-url")
 
     private suspend fun apiGet(
         path: String,
@@ -491,6 +654,8 @@ class VwApi {
         val response = client.get("$BASE_URL$path") {
             header(HttpHeaders.Authorization, "Bearer $token")
             header(HttpHeaders.UserAgent, APP_USER_AGENT)
+            header(HttpHeaders.Accept, "application/json")
+            header(HttpHeaders.AcceptLanguage, "en-US,en;q=0.9")
             appHeaders()
             query.forEach { (key, value) -> parameter(key, value) }
         }
@@ -517,7 +682,12 @@ class VwApi {
     ): HttpResponse = client.request(url) {
         method = HttpMethod.Post
         contentType(ContentType.Application.FormUrlEncoded)
-        header(HttpHeaders.UserAgent, if (appHeaders) APP_USER_AGENT else WEB_USER_AGENT)
+        if (appHeaders) {
+            header(HttpHeaders.UserAgent, APP_USER_AGENT)
+            header(HttpHeaders.Accept, "application/json")
+        } else {
+            webBrowserHeaders()
+        }
         header("X-Requested-With", "com.vw.carnet.release")
         if (referer != null) {
             header("Referer", referer)
@@ -536,7 +706,7 @@ class VwApi {
         while (current.status.value in 300..399 && hops < 12) {
             val location = current.headers[HttpHeaders.Location] ?: break
             current = client.get(resolveUrl(current.request.url.toString(), location)) {
-                header(HttpHeaders.UserAgent, WEB_USER_AGENT)
+                webBrowserHeaders()
                 header("X-Requested-With", "com.vw.carnet.release")
             }
             hops++
@@ -557,6 +727,16 @@ class VwApi {
             hops++
         }
         return current
+    }
+
+    private fun io.ktor.client.request.HttpRequestBuilder.webBrowserHeaders() {
+        header(HttpHeaders.UserAgent, WEB_USER_AGENT)
+        header(HttpHeaders.AcceptLanguage, "en-US,en;q=0.9")
+        header(
+            HttpHeaders.Accept,
+            "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        )
+        header("Upgrade-Insecure-Requests", "1")
     }
 
     private fun io.ktor.client.request.HttpRequestBuilder.appHeaders() {
@@ -737,10 +917,18 @@ class VwApi {
             .joinToString("") { "%02x".format(it) }
 
     private fun jwtExpiry(token: String): Long? = runCatching {
+        jwtPayload(token).long("exp")
+    }.getOrNull()
+
+    private fun jwtClaimString(token: String, claim: String): String? = runCatching {
+        jwtPayload(token).text(claim)
+    }.getOrNull()
+
+    private fun jwtPayload(token: String): JsonObject {
         val payload = token.split(".")[1]
         val decoded = Base64.decode(payload, Base64.URL_SAFE or Base64.NO_WRAP)
-        json.parseToJsonElement(String(decoded, Charsets.UTF_8)).jsonObject.long("exp")
-    }.getOrNull()
+        return json.parseToJsonElement(String(decoded, Charsets.UTF_8)).jsonObject
+    }
 
     private fun stableAppUuid(seed: String): String =
         UUID.nameUUIDFromBytes("lightvw-$seed".toByteArray(Charsets.UTF_8)).toString()
@@ -771,6 +959,7 @@ class VwApi {
     class VwApiException(val kind: Kind, message: String) : Exception(message)
 
     private companion object {
+        const val AUTH_TAG = "VwAuth"
         const val BASE_URL = "https://b-h-s.spr.us00.p.con-veh.net"
         const val IDENTITY_URL = "https://identity.na.vwgroup.io"
         const val CLIENT_ID = "59992128-69a9-42c3-8621-7942041ba824_MYVW_ANDROID"
@@ -779,9 +968,8 @@ class VwApi {
         const val DEVICE_MODEL = "SM-G975U"
         const val APP_USER_AGENT = "okhttp/5.3.2"
         const val WEB_USER_AGENT =
-            "Mozilla/5.0 (Linux; Android 11; SM-G975U Build/RP1A.200720.012; wv) " +
-                "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 " +
-                "Chrome/83.0.4103.106 Mobile Safari/537.36"
+            "Mozilla/5.0 (Linux; Android 14; TLP301) AppleWebKit/537.36 " +
+                "(KHTML, like Gecko) Version/4.0 Chrome/131.0.6778.135 Mobile Safari/537.36"
 
         val FORM_REGEX = Regex("""<form\b([^>]*)>(.*?)</form>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
         val INPUT_REGEX = Regex("""<input\b([^>]*)>""", RegexOption.IGNORE_CASE)
