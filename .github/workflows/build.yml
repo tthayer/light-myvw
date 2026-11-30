@@ -20,10 +20,10 @@ jobs:
 
     steps:
       - name: Check out
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
@@ -31,13 +31,12 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Install Android platform and build tools
         run: |
-          yes | sdkmanager --licenses >/dev/null
-          sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+          set -euo pipefail
+          SDKMANAGER="$(command -v sdkmanager || find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/cmdline-tools" -name sdkmanager | head -1)"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "platform-tools" "platforms;android-36" "build-tools;36.0.0"
 
       - name: Verify build inputs
         run: |
@@ -50,6 +49,12 @@ jobs:
           :tool:assembleDebug :tool:assembleRelease
           --no-daemon --stacktrace
 
+      - name: Write checksums
+        run: |
+          cd tool/build/outputs/apk
+          shasum -a 256 debug/tool-debug.apk release/tool-release.apk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
       - name: Upload APKs
         uses: actions/upload-artifact@v4
         with:
@@ -59,17 +64,4 @@ jobs:
           path: |
             tool/build/outputs/apk/debug/tool-debug.apk
             tool/build/outputs/apk/release/tool-release.apk
-
-      - name: Write checksums
-        run: |
-          cd tool/build/outputs/apk
-          shasum -a 256 debug/tool-debug.apk release/tool-release.apk > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-
-      - name: Upload checksums
-        uses: actions/upload-artifact@v4
-        with:
-          name: light-myvw-checksums
-          if-no-files-found: error
-          retention-days: 14
-          path: tool/build/outputs/apk/SHA256SUMS.txt
+            tool/build/outputs/apk/SHA256SUMS.txt
