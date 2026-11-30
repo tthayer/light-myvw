@@ -465,16 +465,12 @@ class VwApi {
         val title = pageTitle(html)
         Log.d(AUTH_TAG, "password-page title=${title ?: "(none)"} fields=${step1Fields.keys}")
 
-        if (lower.contains("register") && lower.contains("set password")) {
+        if (lower.contains("\"template\":\"registercredentials\"") ||
+            title?.contains("register", ignoreCase = true) == true
+        ) {
             throw VwApiException(
                 Kind.AuthFailed,
                 "VW does not recognize this email as an existing myVW account. Check the address or create the account in the official app first.",
-            )
-        }
-        if (lower.contains("terms-and-conditions") || lower.contains("terms and conditions")) {
-            throw VwApiException(
-                Kind.AuthFailed,
-                "VW is showing a terms/consent page. Open the official myVW app once, accept any pending terms, then retry here.",
             )
         }
 
@@ -531,9 +527,6 @@ class VwApi {
         }
         if (response.status.value >= 500) {
             throw VwApiException(Kind.AuthFailed, "VW's sign-in service returned HTTP ${response.status.value}. This is a VW outage; try again later.")
-        }
-        if (response.status.value == 200) {
-            throw VwApiException(Kind.AuthFailed, authFailureMessage(200, pageUrl, response.bodyAsText()))
         }
         return response
     }
@@ -607,12 +600,12 @@ class VwApi {
                 "VW rate-limited the sign-in. Wait a few minutes before retrying."
             lower.contains("terms-and-conditions") ->
                 "VW stopped at a terms/consent page. Open the official myVW app once, accept any pending terms, then retry."
-            lower.contains("consent") ->
+            lower.contains("consent/users") || lower.contains("consent-page") ->
                 "VW stopped at a consent page. Open the official myVW app once, complete any consent prompt, then retry."
             lower.contains("incorrect") || lower.contains("invalid credentials") ||
                 (lower.contains("error") && lower.contains("password")) ->
                 "VW rejected the email/password combination."
-            lower.contains("register") && lower.contains("password") ->
+            lower.contains("\"template\":\"registercredentials\"") || title?.contains("register", ignoreCase = true) == true ->
                 "VW does not recognize this email as an existing myVW account."
             else -> "No authorization code was returned."
         }
