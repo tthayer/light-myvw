@@ -1,0 +1,9 @@
+[tool]
+id = "com.tony.lightvw"
+label = "VW Remote"
+versionCode = 1
+versionName = "0.1.0"
+permissions = ["android.permission.INTERNET", "android.permission.ACCESS_NETWORK_STATE"]
+capabilities = []
+serverPackage = "com.lightos"
+orientation = "portrait"
