@@ -588,7 +588,10 @@ class VwApi {
             status.text("lockStatus").equals("UNLOCKED", true) -> LockState.Unlocked
             locks == null -> LockState.Unknown
             else -> {
-                val values = locks.values.mapNotNull { runCatching { it.jsonPrimitive.content }.getOrNull() }
+                val values = locks.values.mapNotNull { value ->
+                    runCatching { value.jsonPrimitive.content }.getOrNull()
+                        ?.takeIf { it.equals("LOCKED", true) || it.equals("UNLOCKED", true) }
+                }
                 when {
                     values.all { it.equals("LOCKED", true) } -> LockState.Locked
                     values.all { it.equals("UNLOCKED", true) } -> LockState.Unlocked
@@ -621,7 +624,7 @@ class VwApi {
         val climateReport = ev?.child("climateStatus")?.child("climateStatusReport")
         val climateSettings = ev?.child("climateStatus")?.child("climateSettings")
         val climateOn = climateReport?.text("climateStatusInd")?.let {
-            it.contains("ON", true) && !it.contains("OFF", true)
+            it.equals("ON", true) || it.contains("ACTIVE", true)
         } ?: false
         val targetTemp = climateSettings?.child("targetTemperature")?.let {
             val value = it.int("temperature")
